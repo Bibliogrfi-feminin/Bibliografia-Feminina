@@ -5,7 +5,7 @@ import {
 } from "lucide-react";
 import { useAuth } from "../lib/AuthContext";
 import { supabase } from "../lib/supabase";
-import { lerCurriculoHtml } from "../lib/lattes";
+import { lerCurriculoApi, lerCurriculoHtml } from "../lib/lattes";
 import { opcoesDeArea } from "../lib/areas";
 import {
   apagarLote, apagarSigla, chaveSigla, listarSiglas, salvarSigla, type Siglas, criarLote, exportarLote, gravarColeta, lerPlanilha, listarItens, listarLotes,
@@ -25,7 +25,9 @@ import {
  * propósito.
  */
 
-const ORIGENS_LATTES = ["https://buscatextual.cnpq.br", "http://buscatextual.cnpq.br"];
+// buscatextual: visualizador antigo (HTML); busca-cv-lattes: o novo (API),
+// para onde o CNPq passou a redirecionar em dez/2026
+const ORIGENS_LATTES = ["https://buscatextual.cnpq.br", "http://buscatextual.cnpq.br", "https://busca-cv-lattes.cnpq.br"];
 const ESPERA_SCRIPT_MS = 25000;
 
 const ROTULO_STATUS: Record<StatusItem, string> = {
@@ -550,13 +552,18 @@ function useColeta(lote: Lote, atualizarItem: (i: ItemColeta) => void) {
       if (!it) return;
 
       if (d.tipo === "captcha") { limparEspera(); setFase("captcha"); return; }
-      if (d.tipo !== "curriculo" || typeof d.html !== "string" || ocupado.current) return;
+      // "curriculo": HTML da página antiga; "curriculo-api": respostas da API da página nova
+      const antigo = d.tipo === "curriculo" && typeof d.html === "string";
+      const novo = d.tipo === "curriculo-api" && typeof d.estrutura === "string" && typeof d.formacao === "string";
+      if ((!antigo && !novo) || ocupado.current) return;
 
       ocupado.current = true;
       limparEspera();
       setFase("lendo");
       try {
-        const cv = lerCurriculoHtml(d.html);
+        const cv = antigo
+          ? lerCurriculoHtml(d.html)
+          : lerCurriculoApi({ idLattes: d.idLattes, estrutura: d.estrutura, formacao: d.formacao, producoes: d.producoes });
         if (!cv.nome && !cv.idLattes) throw new Error("A página não parece um currículo Lattes.");
         const salvo = await gravarColeta(it, cv);
         atualizarItem(salvo);

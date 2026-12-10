@@ -1,6 +1,17 @@
 /**
- * Leitura de um currículo Lattes a partir do HTML da página pública
- * (buscatextual.cnpq.br/buscatextual/visualizacv.do).
+ * Leitura de um currículo Lattes, em dois formatos:
+ *
+ *  - antigo: o HTML da página pública
+ *    (buscatextual.cnpq.br/buscatextual/visualizacv.do) → `lerCurriculoHtml`;
+ *  - novo (dez/2026): o visualizador busca-cv-lattes.cnpq.br/curriculo/<id>
+ *    monta a página a partir de uma API, e o userscript repassa as
+ *    respostas dela (estrutura, XML da formação, lista de produções) →
+ *    `lerCurriculoApi`, mais abaixo.
+ *
+ * Os dois devolvem o mesmo `CurriculoLattes`, então o resto do portal não
+ * sabe de qual formato veio.
+ *
+ * Formato antigo:
  *
  * Quem baixa a página é a própria anotadora, no navegador dela, depois de
  * resolver o captcha; o userscript (public/coleta-lattes.user.js) só
@@ -191,11 +202,14 @@ const SECOES_OBRAS: { padrao: RegExp; tipo: string | null; publicacao: boolean }
   { padrao: /^cap[ií]tulos de livros/i, tipo: "Capítulo de Livro (Coletânea)", publicacao: true },
   { padrao: /^textos em jornais/i, tipo: "Coluna em Jornais e Sites", publicacao: true },
   { padrao: /^trabalhos completos publicados em anais/i, tipo: "Anais de Eventos", publicacao: true },
+  // formato novo: completos e resumos vêm juntos neste grupo
+  { padrao: /^trabalhos publicados em anais/i, tipo: "Anais de Eventos", publicacao: true },
   { padrao: /^resumos expandidos/i, tipo: "Anais de Eventos", publicacao: true },
   { padrao: /^resumos publicados em anais/i, tipo: "Anais de Eventos", publicacao: true },
   { padrao: /^outras produ[çc][õo]es bibliogr/i, tipo: null, publicacao: true },
   { padrao: /^pref[áa]cio/i, tipo: null, publicacao: true },
-  { padrao: /^tradu[çc][ãa]o/i, tipo: null, publicacao: true },
+  // "Tradução" (antigo) e "Traduções" (novo)
+  { padrao: /^tradu[çc]/i, tipo: null, publicacao: true },
   { padrao: /^partitura/i, tipo: null, publicacao: false },
   { padrao: /^apresenta[çc][õo]es de trabalho/i, tipo: null, publicacao: false },
 ];
@@ -276,6 +290,234 @@ export function anoDaCitacao(citacao: string): string | null {
   const limite = new Date().getFullYear() + 1;
   const anos = Array.from(limpa.matchAll(/\b(19\d{2}|20\d{2})\b/g)).map((m) => +m[1]).filter((a) => a <= limite);
   return anos.length ? String(anos[anos.length - 1]) : null;
+}
+
+// =================================================== formato novo (API)
+
+/**
+ * O que o userscript repassa da página nova, cru, como a API do CNPq
+ * devolve (busca-cv-lattes-api.cnpq.br/busca-textual-api/v1/busca-curriculo/cv/<id>):
+ *  - estrutura: `/estrutura`, JSON com `cvdoc` (outro JSON, em texto);
+ *  - formacao: `/secao.xml?secao=formacao`, o XML do Lattes;
+ *  - producoes: `/producao/por-sequencias`, lista de objetos.
+ */
+export interface CurriculoApi {
+  idLattes?: string | null;
+  estrutura: string;
+  formacao: string;
+  producoes: unknown;
+}
+
+export function lerCurriculoApi(dados: CurriculoApi): CurriculoLattes {
+  const avisos: string[] = [];
+
+  let cv: any = null;
+  try {
+    const est = JSON.parse(dados.estrutura);
+    cv = typeof est.cvdoc === "string" ? JSON.parse(est.cvdoc) : est.cvdoc;
+  } catch {
+    avisos.push("Não deu para ler os dados gerais do currículo (estrutura).");
+  }
+
+  const nome = entidades(texto(cv?.["DADOS-GERAIS"]?.["NOME-COMPLETO"])) || null;
+  if (!nome) avisos.push("Nome não encontrado no currículo.");
+
+  const idLattes = texto(cv?.["NUMERO-IDENTIFICADOR"]) || dados.idLattes || null;
+  if (!idLattes) avisos.push("ID Lattes não encontrado no currículo.");
+
+  // "11122024" → "11/12/2024"
+  const d = texto(cv?.["DATA-ATUALIZACAO"]).match(/^(\d{2})(\d{2})(\d{4})$/);
+  const atualizacao = d ? `${d[1]}/${d[2]}/${d[3]}` : null;
+  if (!atualizacao) avisos.push("Data da última atualização não encontrada.");
+
+  const formacao = lerFormacaoXml(dados.formacao, avisos);
+  const obras = lerObrasApi(dados.producoes, avisos);
+
+  return { nome, idLattes, atualizacao, ...formacao, obras, avisos };
+}
+
+const NIVEIS_XML: Record<string, Nivel | undefined> = {
+  ESPECIALIZACAO: "especializacao",
+  MESTRADO: "mestrado",
+  "MESTRADO-PROFISSIONALIZANTE": "mestrado",
+  DOUTORADO: "doutorado",
+  "LIVRE-DOCENCIA": "livre-docencia",
+  // GRADUACAO, POS-DOUTORADO etc. não são titulação para a planilha
+};
+
+const ROTULO_NIVEL: Record<Nivel, string> = {
+  especializacao: "Especialização", mestrado: "Mestrado", doutorado: "Doutorado", "livre-docencia": "Livre-docência",
+};
+
+function lerFormacaoXml(xml: string, avisos: string[]) {
+  const r = {
+    especialista: false, mestre: false, doutora: false, livreDocente: false,
+    mestrado: null as Titulacao | null, doutorado: null as Titulacao | null,
+    livreDocencia: null as Titulacao | null, emAndamento: [] as string[],
+  };
+
+  const doc = new DOMParser().parseFromString(xml || "", "application/xml");
+  const raiz = doc.querySelector("FORMACAO-ACADEMICA-TITULACAO");
+  if (doc.querySelector("parsererror") || !raiz) {
+    avisos.push("Seção \"Formação acadêmica/titulação\" não encontrada.");
+    return r;
+  }
+
+  // a sigla não vem na titulação: vem numa tabela à parte, pelo código
+  const siglas = new Map<string, string>();
+  for (const i of Array.from(doc.querySelectorAll("INFORMACAO-ADICIONAL-INSTITUICAO"))) {
+    const cod = i.getAttribute("CODIGO-INSTITUICAO");
+    const sig = limpo(i.getAttribute("SIGLA-INSTITUICAO") ?? "");
+    if (cod && sig) siglas.set(cod, sig);
+  }
+
+  const at = (e: Element, ...nomes: string[]) => {
+    for (const n of nomes) { const v = limpo(e.getAttribute(n) ?? ""); if (v) return v; }
+    return "";
+  };
+
+  // o Lattes antigo listava da mais recente para a mais antiga e valia a
+  // primeira de cada nível; aqui a ordem do XML não é garantida, então
+  // ordena pelo ano
+  const itens = Array.from(raiz.children)
+    .map((e) => ({ e, nivel: NIVEIS_XML[e.tagName] }))
+    .filter((x): x is { e: Element; nivel: Nivel } => !!x.nivel)
+    .map((x) => ({ ...x, ano: at(x.e, "ANO-DE-OBTENCAO-DO-TITULO", "ANO-DE-CONCLUSAO", "ANO-DE-INICIO") }))
+    .sort((a, b) => (+b.ano || 0) - (+a.ano || 0));
+
+  for (const { e, nivel } of itens) {
+    const status = at(e, "STATUS-DO-CURSO").toUpperCase();
+    if (status && status !== "CONCLUIDO") {
+      const situacao = status === "EM_ANDAMENTO" ? "em andamento" : status.toLowerCase().replace(/_/g, " ");
+      const curso = at(e, "NOME-CURSO");
+      r.emAndamento.push(`${ROTULO_NIVEL[nivel]} ${situacao}${curso ? ` em ${curso}` : ""} (${at(e, "ANO-DE-INICIO") || "?"} - Atual)`);
+      continue;
+    }
+
+    const t: Titulacao = {
+      titulo: entidades(at(e, "TITULO-DA-DISSERTACAO-TESE", "TITULO-DA-MONOGRAFIA", "TITULO-DO-TRABALHO")) || null,
+      ano: at(e, "ANO-DE-OBTENCAO-DO-TITULO", "ANO-DE-CONCLUSAO") || null,
+      instituicao: entidades(at(e, "NOME-INSTITUICAO")) || null,
+      sigla: siglas.get(at(e, "CODIGO-INSTITUICAO")) ?? null,
+    };
+    if (nivel === "especializacao") r.especialista = true;
+    if (nivel === "mestrado" && !r.mestre) { r.mestre = true; r.mestrado = t; }
+    if (nivel === "doutorado" && !r.doutora) { r.doutora = true; r.doutorado = t; }
+    if (nivel === "livre-docencia" && !r.livreDocente) { r.livreDocente = true; r.livreDocencia = t; }
+  }
+  return r;
+}
+
+/**
+ * Nome do grupo como a página nova mostra (e como o Lattes antigo chamava
+ * as seções, para valer a mesma tabela SECOES_OBRAS). Livros e capítulos
+ * vêm juntos em "Livros e Capítulos" e se separam pelo tipo.
+ */
+function grupoDaProducao(p: any): string {
+  const sub = texto(p.subTipoproducao);
+  if (/^livros e cap[ií]tulos/i.test(sub)) {
+    return /cap[ií]tulo/i.test(texto(p.producaoNomeTipo)) ? "Capítulos de livros publicados" : "Livros publicados/organizados ou edições";
+  }
+  return sub;
+}
+
+function lerObrasApi(producoes: unknown, avisos: string[]): ObraLattes[] {
+  if (!Array.isArray(producoes)) {
+    avisos.push("A lista de produções não veio no formato esperado.");
+    return [];
+  }
+  const obras: ObraLattes[] = [];
+  const desconhecidas = new Set<string>();
+
+  for (const p of producoes as any[]) {
+    if (!p || typeof p !== "object") continue;
+    // só a produção bibliográfica, como no formato antigo
+    if (!/bibliogr/i.test(texto(p.tipoProducao))) continue;
+    const grupo = grupoDaProducao(p);
+    if (!grupo || FORA_DA_BIBLIOGRAFICA.test(grupo)) continue;
+
+    const conhecida = SECOES_OBRAS.find((s) => s.padrao.test(grupo));
+    if (!conhecida) desconhecidas.add(grupo);
+
+    const citacao = citacaoApi(p, grupo);
+    if (!citacao) continue;
+    const ano = texto(p.anoProducao).match(/^\d{4}$/)?.[0] ?? anoDaCitacao(citacao);
+    obras.push({
+      secao: grupo,
+      tipoSugerido: conhecida?.tipo ?? null,
+      citacao,
+      ano,
+      foraDoRecorte: !(conhecida?.publicacao ?? true) || !ano || +ano < ANO_MINIMO_OBRAS,
+    });
+  }
+
+  for (const n of desconhecidas) avisos.push(`Seção de produção não reconhecida: "${n}" (obras incluídas sem tipo sugerido).`);
+  return obras;
+}
+
+/**
+ * A API não manda a referência pronta (só para livros e capítulos): ela é
+ * montada aqui, no formato que o Lattes antigo usava —
+ * "AUTORES. Título. Fonte, v. 1, n. 2, p. 3-5, 2020."
+ */
+function citacaoApi(p: any, grupo: string): string {
+  const titulo = entidades(texto(p.tituloProducao));
+  if (!titulo) return "";
+  const autores = (Array.isArray(p.coautores) ? p.coautores : [])
+    .map((a: any) => entidades(texto(a?.nomeCitacaoBibliografica)))
+    .filter(Boolean)
+    .join("; ");
+  const ano = texto(p.anoProducao);
+  const vol = texto(p.numeroVolume), fasc = texto(p.numeroFasciculo);
+  const pi = texto(p.numeroPaginaInicial), pf = texto(p.numeroPaginaFinal);
+  const paginas = pi && pf ? `p. ${pi}-${pf}` : pi ? `p. ${pi}` : "";
+  const ref0 = Array.isArray(p.capitulosLivro) ? p.capitulosLivro[0] : null;
+
+  const juntar = (...partes: string[]) => partes.filter(Boolean).join(", ");
+  let fonte = "";
+
+  if (/^cap[ií]tulos/i.test(grupo)) {
+    fonte = entidades(texto(ref0?.referenciaCapituloFormatada));
+  } else if (/^livros/i.test(grupo)) {
+    fonte = entidades(texto(ref0?.referenciaLivroFormatada))
+      || juntar(texto(p.numeroFasciculo) ? `${texto(p.numeroFasciculo)} ed` : "",
+                [texto(p.cidadeEditora), texto(p.nomeEditora)].filter(Boolean).join(": "), ano);
+  } else if (/^textos em jornais/i.test(grupo)) {
+    fonte = entidades(texto(ref0?.textoJornalFormatado))
+      || juntar(texto(p.tituloPeriodicoPublic), texto(p.cidadeEditora), paginas, ano);
+  } else if (/anais/i.test(grupo)) {
+    const evento = texto(p.nomeEvento);
+    let anais = texto(p.tituloDosAnaisOuProcedings);
+    // muitas vezes o título dos anais é o próprio nome do evento
+    if (anais && evento && anais.toLowerCase() === evento.toLowerCase()) anais = "";
+    const editora = [texto(p.cidadeEditora), texto(p.nomeEditora)].filter(Boolean).join(": ");
+    fonte = [evento ? `In: ${evento}` : "", juntar(anais, editora, vol ? `v. ${vol}` : "", paginas, ano)].filter(Boolean).join(". ");
+  } else if (/^artigos/i.test(grupo) || texto(p.tituloPeriodicoPublic) || texto(p.nmePeriodico)) {
+    fonte = juntar(texto(p.tituloPeriodicoPublic) || texto(p.nmePeriodico),
+                   vol ? `v. ${vol}` : "", fasc ? `n. ${fasc}` : "", paginas, ano);
+  } else {
+    // "Outra produção bibliográfica" e afins: o nome do tipo não diz nada
+    // na citação (a seção já diz)
+    fonte = juntar([texto(p.cidadeEditora), texto(p.nomeEditora)].filter(Boolean).join(": "), paginas, ano);
+  }
+
+  // a referência pronta às vezes já começa pelo título
+  const corpo = fonte && limpo(fonte).toLowerCase().startsWith(titulo.toLowerCase())
+    ? fonte
+    : [titulo, fonte].filter(Boolean).map((s) => s.replace(/\.\s*$/, "")).join(". ");
+  return limpo(`${autores ? `${autores.replace(/\.$/, "")}. ` : ""}${corpo.replace(/\.\s*$/, "")}.`)
+    .replace(/\.\.(?=\s)/g, ".");
+}
+
+/** Campo da API: string, número, ou null/objeto vazio quando não há. */
+const texto = (v: unknown): string => (typeof v === "string" || typeof v === "number" ? limpo(String(v)) : "");
+
+/** "Sacha Calmon &amp; Advogados" → "Sacha Calmon & Advogados" */
+function entidades(s: string): string {
+  if (!s.includes("&")) return s;
+  const t = document.createElement("textarea");
+  t.innerHTML = s;
+  return t.value;
 }
 
 // ------------------------------------------------------------ utilitários
