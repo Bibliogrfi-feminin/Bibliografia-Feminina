@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         BPF — Coleta Lattes
 // @namespace    https://bibliografia-feminina-mu.vercel.app
-// @version      2.0.0
+// @version      2.0.1
 // @description  Envia o currículo Lattes aberto pelo portal da Bibliografia Processual Feminina de volta ao portal. Não resolve captcha nem abre nada sozinho.
 // @match        *://buscatextual.cnpq.br/buscatextual/visualizacv.do*
 // @match        https://busca-cv-lattes.cnpq.br/curriculo/*
@@ -33,6 +33,8 @@
 
   // Só estas origens recebem a página. Mudou o endereço do portal, mude aqui.
   var PORTAIS = [
+    "https://www.bibliografiaprocessualfeminina.com",
+    "https://bibliografiaprocessualfeminina.com",
     "https://bibliografia-feminina-mu.vercel.app",
     "http://localhost:5173",
     "http://localhost:3000",
